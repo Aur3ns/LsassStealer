@@ -9,7 +9,7 @@
 
 CC      = x86_64-w64-mingw32-gcc
 CFLAGS  = -O2 -s -Wall -Wextra -DUNICODE -D_UNICODE
-LDFLAGS = -static -lz -lws2_32 -ldbghelp -lm
+LDFLAGS = -static -lz -lws2_32 -ldbghelp -lm -lsecur32
 TARGET  = morpheus.exe
 SRC     = morpheus.c
 

@@ -223,6 +223,24 @@ while ($true) {
     if (-not $senderAddr) { $senderAddr = $remoteEP }
     if ($pktData.Length -lt 48) { continue }
 
+    # send NTP server response (DPI evasion)
+    try {
+        $resp = [byte[]]::new(48)
+        $resp[0] = (0 -shl 6) -bor (3 -shl 3) -bor 4  # LI=0 VN=3 Mode=4(server)
+        $resp[1] = 2  # stratum
+        $resp[2] = $pktData[2]  # echo poll
+        $resp[3] = 0xEC
+        $ntpNow = [uint32]([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 2208988800)
+        $nowBytes = [byte[]]@(($ntpNow -shr 24) -band 0xFF, ($ntpNow -shr 16) -band 0xFF, ($ntpNow -shr 8) -band 0xFF, $ntpNow -band 0xFF)
+        [Array]::Copy($nowBytes, 0, $resp, 16, 4)  # Ref TS
+        [Array]::Copy($pktData, 40, $resp, 24, 8)   # Orig TS = client's Xmit
+        [Array]::Copy($nowBytes, 0, $resp, 32, 4)  # Recv TS
+        $resp[36] = 0x80  # .5 frac
+        [Array]::Copy($nowBytes, 0, $resp, 40, 4)  # Xmit TS
+        $resp[44] = 0xA0
+        [void]$udpClient.Send($resp, 48, $remoteEP)
+    } catch {}
+
     # extract 16-byte payload from the 4 fraction fields
     $payload = $pktData[20..23] + $pktData[28..31] + $pktData[36..39] + $pktData[44..47]
     $seqRaw = ([uint32]$payload[0] -shl 24) -bor ([uint32]$payload[1] -shl 16) -bor ([uint32]$payload[2] -shl 8) -bor [uint32]$payload[3]

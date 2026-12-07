@@ -156,6 +156,33 @@ def rs_decode_block(block_data, fec_data, k_block):
         recovered[i] = bytes(result_bytes[i])
     return recovered
 
+# --- NTP Response (DPI evasion) ---
+# NTP epoch: seconds between 1900-01-01 and 1970-01-01
+NTP_EPOCH_OFFSET = 2208988800
+
+def build_ntp_response(request_pkt: bytes) -> bytes:
+    """Build a valid NTP server response so DPI sees normal request/response pairs."""
+    resp = bytearray(48)
+    # LI=0, VN=3, Mode=4 (server)
+    resp[0] = (0 << 6) | (3 << 3) | 4
+    resp[1] = 2  # stratum 2
+    resp[2] = request_pkt[2] if len(request_pkt) > 2 else 6  # echo poll
+    resp[3] = 0xEC & 0xFF  # precision ~-20
+
+    now = int(time.time()) + NTP_EPOCH_OFFSET
+    # Reference TS: a few seconds ago
+    struct.pack_into('>I', resp, 16, now - 3)
+    # Originate TS: echo client's Transmit TS (seconds)
+    resp[24:28] = request_pkt[40:44]
+    resp[28:32] = request_pkt[44:48]
+    # Receive TS: now
+    struct.pack_into('>I', resp, 32, now)
+    struct.pack_into('>I', resp, 36, 0x80000000)  # .5 fraction
+    # Transmit TS: now (+ tiny offset)
+    struct.pack_into('>I', resp, 40, now)
+    struct.pack_into('>I', resp, 44, 0xA0000000)
+    return bytes(resp)
+
 # --- Receiver ---
 
 def run_receiver(host, port, output_file, key_hex, base_timeout=BASE_TIMEOUT):
@@ -195,6 +222,12 @@ def run_receiver(host, port, output_file, key_hex, base_timeout=BASE_TIMEOUT):
 
         if len(pkt) < 48:
             continue
+
+        # send NTP server response (DPI: looks like normal NTP exchange)
+        try:
+            sock.sendto(build_ntp_response(pkt), addr)
+        except OSError:
+            pass
 
         # extract 16-byte payload from the 4 fraction fields
         payload = pkt[20:24] + pkt[28:32] + pkt[36:40] + pkt[44:48]

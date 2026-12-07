@@ -1,8 +1,16 @@
-<h1 align="center">Morpheus</h1>
+<p align="center">
+  <img src="assets/morpheus.jpg" alt="Morpheus" width="700"/>
+</p>
 
 <p align="center">
-  In-memory credential dump &amp; NTP covert channel exfiltration.<br>
-  <b>FOR AUTHORIZED SECURITY TESTING ONLY.</b>
+  <img src="https://img.shields.io/badge/language-C-brightgreen?style=flat-square" alt="Language"/>
+  <img src="https://img.shields.io/badge/version-2.0-green?style=flat-square" alt="Version"/>
+  <img src="https://img.shields.io/badge/license-MIT-yellow?style=flat-square" alt="License"/>
+</p>
+
+<p align="center">
+  <b>In-memory credential dump &amp; NTP covert channel exfiltration.</b><br>
+  <sub>FOR AUTHORIZED SECURITY TESTING ONLY.</sub>
 </p>
 
 ---

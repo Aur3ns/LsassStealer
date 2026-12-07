@@ -198,6 +198,12 @@ for ($i = 0; $i -lt 32; $i++) {
     $keyBytes[$i] = [Convert]::ToByte($Key.Substring($i*2, 2), 16)
 }
 
+# derive seq obfuscation mask from key (matches C: ChaCha20(key, nonce=0xFF*12, zeros))
+$maskNonce = [byte[]](@(0xFF) * 12)
+$maskBuf = Invoke-ChaCha20Decrypt $keyBytes $maskNonce ([byte[]]::new(4))
+$seqMask = ([uint32]$maskBuf[0] -shl 24) -bor ([uint32]$maskBuf[1] -shl 16) -bor ([uint32]$maskBuf[2] -shl 8) -bor [uint32]$maskBuf[3]
+Write-Log "INFO" "Seq mask derived."
+
 $udpClient = [System.Net.Sockets.UdpClient]::new($Port)
 $udpClient.Client.ReceiveTimeout = 5000
 $udpClient.Client.ReceiveBufferSize = 1 -shl 20
@@ -268,14 +274,17 @@ while ($true) {
     } catch {}
 
     # extract 16-byte payload from the 4 fraction fields
-    $payload = $pktData[20..23] + $pktData[28..31] + $pktData[36..39] + $pktData[44..47]
-    $seqRaw = ([uint32]$payload[0] -shl 24) -bor ([uint32]$payload[1] -shl 16) -bor ([uint32]$payload[2] -shl 8) -bor [uint32]$payload[3]
+    $payload = [byte[]]($pktData[20..23] + $pktData[28..31] + $pktData[36..39] + $pktData[44..47])
+    $seqMasked = ([uint32]$payload[0] -shl 24) -bor ([uint32]$payload[1] -shl 16) -bor ([uint32]$payload[2] -shl 8) -bor [uint32]$payload[3]
+    $seqRaw = $seqMasked -bxor $seqMask
 
     # header
     if ($seqRaw -eq 0xFFFFFFFF) {
         if (-not $headerReceived) {
-            $totalFragments = ([uint32]$payload[4] -shl 24) -bor ([uint32]$payload[5] -shl 16) -bor ([uint32]$payload[6] -shl 8) -bor [uint32]$payload[7]
-            $totalSize = ([uint32]$payload[8] -shl 24) -bor ([uint32]$payload[9] -shl 16) -bor ([uint32]$payload[10] -shl 8) -bor [uint32]$payload[11]
+            $hdrNonce = ConvertTo-Nonce 0xFFFFFFFF
+            $hdrDec = Invoke-ChaCha20Decrypt $keyBytes $hdrNonce ([byte[]]$payload[4..15])
+            $totalFragments = ([uint32]$hdrDec[0] -shl 24) -bor ([uint32]$hdrDec[1] -shl 16) -bor ([uint32]$hdrDec[2] -shl 8) -bor [uint32]$hdrDec[3]
+            $totalSize = ([uint32]$hdrDec[4] -shl 24) -bor ([uint32]$hdrDec[5] -shl 16) -bor ([uint32]$hdrDec[6] -shl 8) -bor [uint32]$hdrDec[7]
             $headerReceived = $true
             Write-Log "INFO" "Header: $totalFragments fragments, $totalSize bytes."
         }
@@ -296,7 +305,7 @@ while ($true) {
         continue
     }
 
-    # data
+    # data (decoys produce out-of-range seq → silently skipped)
     $seq = $seqRaw
     if ($seq -ge $totalFragments) { continue }
     $nonce = ConvertTo-Nonce $seq

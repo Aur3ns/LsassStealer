@@ -71,6 +71,11 @@ def chacha20_decrypt(key: bytes, nonce: bytes, data: bytes) -> bytes:
 def seq_to_nonce(seq: int) -> bytes:
     return b'\x00' * 8 + struct.pack('>I', seq)
 
+def derive_seq_mask(key: bytes) -> int:
+    nonce = b'\xff' * 12
+    buf = chacha20_decrypt(key, nonce, b'\x00' * 4)
+    return struct.unpack('>I', buf)[0]
+
 # --- GF(256) ---
 GF_EXP = [0] * 512
 GF_LOG = [0] * 256
@@ -226,6 +231,9 @@ def run_receiver(host, port, output_file, key_hex, base_timeout=BASE_TIMEOUT):
     sock.settimeout(5)
     logging.info(f"Listening on {host}:{port}")
 
+    seq_mask = derive_seq_mask(key)
+    logging.info(f"Seq mask derived from key.")
+
     header_received = False
     total_fragments = total_size = 0
     data_packets = {}   # seq -> bytes(FRAGMENT_DATA_SIZE)
@@ -259,14 +267,17 @@ def run_receiver(host, port, output_file, key_hex, base_timeout=BASE_TIMEOUT):
             pass
 
         # extract 16-byte payload from the 4 fraction fields
-        payload = pkt[20:24] + pkt[28:32] + pkt[36:40] + pkt[44:48]
-        seq_raw = struct.unpack('>I', payload[0:4])[0]
+        payload = bytearray(pkt[20:24] + pkt[28:32] + pkt[36:40] + pkt[44:48])
+        seq_masked = struct.unpack('>I', payload[0:4])[0]
+        seq_raw = seq_masked ^ seq_mask
 
         # --- header ---
         if seq_raw == 0xFFFFFFFF:
             if not header_received:
-                total_fragments = struct.unpack('>I', payload[4:8])[0]
-                total_size = struct.unpack('>I', payload[8:12])[0]
+                nonce = seq_to_nonce(0xFFFFFFFF)
+                decrypted_hdr = chacha20_decrypt(key, nonce, bytes(payload[4:16]))
+                total_fragments = struct.unpack('>I', decrypted_hdr[0:4])[0]
+                total_size = struct.unpack('>I', decrypted_hdr[4:8])[0]
                 header_received = True
                 logging.info(f"Header: {total_fragments} fragments, {total_size} bytes compressed.")
             continue
@@ -274,7 +285,7 @@ def run_receiver(host, port, output_file, key_hex, base_timeout=BASE_TIMEOUT):
         if not header_received:
             continue
 
-        encrypted = payload[4:16]
+        encrypted = bytes(payload[4:16])
 
         # --- FEC packet (high bit set) ---
         if seq_raw & 0x80000000:
@@ -289,7 +300,7 @@ def run_receiver(host, port, output_file, key_hex, base_timeout=BASE_TIMEOUT):
         # --- data packet ---
         seq = seq_raw
         if seq >= total_fragments:
-            continue  # out of range, skip
+            continue  # out of range or decoy — skip silently
 
         nonce = seq_to_nonce(seq)
         decrypted = chacha20_decrypt(key, nonce, encrypted)

@@ -235,7 +235,8 @@ while ($true) {
         if ($refId -in @('DENY','RSTR','RATE')) { continue }
     }
 
-    # send NTPv4 server response (DPI evasion)
+    # send NTPv4 server response with realistic RTT jitter
+    Start-Sleep -Milliseconds (Get-Random -Minimum 1 -Maximum 35)
     try {
         $resp = [byte[]]::new(48)
         $clientVN = ($pktData[0] -shr 3) -band 0x07

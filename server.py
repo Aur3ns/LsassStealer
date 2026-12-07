@@ -260,9 +260,11 @@ def run_receiver(host, port, output_file, key_hex, base_timeout=BASE_TIMEOUT):
         if is_kod_packet(pkt):
             continue
 
-        # send NTP server response (DPI: looks like normal NTP exchange)
+        # send NTP server response with realistic RTT jitter
         try:
-            sock.sendto(build_ntp_response(pkt, host or '127.0.0.1'), addr)
+            time.sleep(random.uniform(0.001, 0.035))  # 1-35ms simulated network delay
+            resp = build_ntp_response(pkt, host or '127.0.0.1')
+            sock.sendto(resp, addr)
         except OSError:
             pass
 

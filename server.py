@@ -156,32 +156,57 @@ def rs_decode_block(block_data, fec_data, k_block):
         recovered[i] = bytes(result_bytes[i])
     return recovered
 
-# --- NTP Response (DPI evasion) ---
-# NTP epoch: seconds between 1900-01-01 and 1970-01-01
+# --- NTP Response (DPI evasion, NTPv4 compliant) ---
 NTP_EPOCH_OFFSET = 2208988800
+import hashlib, random
 
-def build_ntp_response(request_pkt: bytes) -> bytes:
-    """Build a valid NTP server response so DPI sees normal request/response pairs."""
+# persistent state for realistic root delay/dispersion drift
+_root_delay = 0x0010
+_root_dispersion = 0x0020
+
+def build_ntp_response(request_pkt: bytes, server_ip: str = '127.0.0.1') -> bytes:
+    global _root_delay, _root_dispersion
     resp = bytearray(48)
-    # LI=0, VN=3, Mode=4 (server)
-    resp[0] = (0 << 6) | (3 << 3) | 4
+    client_vn = (request_pkt[0] >> 3) & 0x07 if len(request_pkt) > 0 else 4
+    if client_vn < 3: client_vn = 4
+    # LI=0, echo client VN, Mode=4 (server)
+    resp[0] = (0 << 6) | (client_vn << 3) | 4
     resp[1] = 2  # stratum 2
-    resp[2] = request_pkt[2] if len(request_pkt) > 2 else 6  # echo poll
-    resp[3] = 0xEC & 0xFF  # precision ~-20
+    resp[2] = request_pkt[2] if len(request_pkt) > 2 else 6
+    resp[3] = 0xEC & 0xFF  # precision -20
+
+    # root delay: drift ±1 (realistic jitter)
+    _root_delay += random.randint(-1, 1)
+    _root_delay = max(0x0008, min(0x0040, _root_delay))
+    struct.pack_into('>I', resp, 4, _root_delay)
+
+    # root dispersion: slowly increases
+    _root_dispersion += random.randint(0, 1)
+    if _root_dispersion > 0x0100:
+        _root_dispersion = 0x0020
+    struct.pack_into('>I', resp, 8, _root_dispersion)
+
+    # reference ID: hash of server IP (stratum 2 convention)
+    ref_id = hashlib.md5(server_ip.encode()).digest()[:4]
+    resp[12:16] = ref_id
 
     now = int(time.time()) + NTP_EPOCH_OFFSET
-    # Reference TS: a few seconds ago
     struct.pack_into('>I', resp, 16, now - 3)
-    # Originate TS: echo client's Transmit TS (seconds)
+    struct.pack_into('>I', resp, 20, random.randint(0, 0xFFFFFFFF))
+    # originate = echo client transmit
     resp[24:28] = request_pkt[40:44]
     resp[28:32] = request_pkt[44:48]
-    # Receive TS: now
     struct.pack_into('>I', resp, 32, now)
-    struct.pack_into('>I', resp, 36, 0x80000000)  # .5 fraction
-    # Transmit TS: now (+ tiny offset)
+    struct.pack_into('>I', resp, 36, random.randint(0, 0xFFFFFFFF))
     struct.pack_into('>I', resp, 40, now)
-    struct.pack_into('>I', resp, 44, 0xA0000000)
+    struct.pack_into('>I', resp, 44, random.randint(0, 0xFFFFFFFF))
     return bytes(resp)
+
+def is_kod_packet(pkt: bytes) -> bool:
+    """Check if incoming is a KoD (Kiss-of-Death) from another NTP source."""
+    if len(pkt) < 48: return False
+    stratum = pkt[1]
+    return stratum == 0 and pkt[12:16] in (b'DENY', b'RSTR', b'RATE')
 
 # --- Receiver ---
 
@@ -223,9 +248,13 @@ def run_receiver(host, port, output_file, key_hex, base_timeout=BASE_TIMEOUT):
         if len(pkt) < 48:
             continue
 
+        # KoD from real NTP infra — ignore (we're not a real server)
+        if is_kod_packet(pkt):
+            continue
+
         # send NTP server response (DPI: looks like normal NTP exchange)
         try:
-            sock.sendto(build_ntp_response(pkt), addr)
+            sock.sendto(build_ntp_response(pkt, host or '127.0.0.1'), addr)
         except OSError:
             pass
 

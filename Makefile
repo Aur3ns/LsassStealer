@@ -9,11 +9,11 @@
 
 CC      = x86_64-w64-mingw32-gcc
 CFLAGS  = -O2 -s -Wall -Wextra -DUNICODE -D_UNICODE
-LDFLAGS = -static -lz -lws2_32 -ldbghelp
+LDFLAGS = -static -lz -lws2_32 -ldbghelp -lm
 TARGET  = morpheus.exe
 SRC     = morpheus.c
 
-$(TARGET): $(SRC)
+$(TARGET): $(SRC) byovd.h
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 clean:

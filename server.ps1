@@ -223,21 +223,47 @@ while ($true) {
     if (-not $senderAddr) { $senderAddr = $remoteEP }
     if ($pktData.Length -lt 48) { continue }
 
-    # send NTP server response (DPI evasion)
+    # KoD check: stratum 0 + DENY/RSTR/RATE → skip
+    if ($pktData[1] -eq 0) {
+        $refId = [System.Text.Encoding]::ASCII.GetString($pktData[12..15])
+        if ($refId -in @('DENY','RSTR','RATE')) { continue }
+    }
+
+    # send NTPv4 server response (DPI evasion)
     try {
         $resp = [byte[]]::new(48)
-        $resp[0] = (0 -shl 6) -bor (3 -shl 3) -bor 4  # LI=0 VN=3 Mode=4(server)
-        $resp[1] = 2  # stratum
+        $clientVN = ($pktData[0] -shr 3) -band 0x07
+        if ($clientVN -lt 3) { $clientVN = 4 }
+        $resp[0] = (0 -shl 6) -bor ($clientVN -shl 3) -bor 4
+        $resp[1] = 2  # stratum 2
         $resp[2] = $pktData[2]  # echo poll
-        $resp[3] = 0xEC
+        $resp[3] = 0xEC  # precision -20
+
+        # root delay/dispersion with drift
+        if (-not $script:rootDelay) { $script:rootDelay = 0x0010; $script:rootDisp = 0x0020 }
+        $script:rootDelay += (Get-Random -Minimum -1 -Maximum 2)
+        $script:rootDelay = [Math]::Max(0x0008, [Math]::Min(0x0040, $script:rootDelay))
+        $script:rootDisp += (Get-Random -Minimum 0 -Maximum 2)
+        if ($script:rootDisp -gt 0x0100) { $script:rootDisp = 0x0020 }
+        $rdBytes = [byte[]]@(($script:rootDelay -shr 24) -band 0xFF, ($script:rootDelay -shr 16) -band 0xFF, ($script:rootDelay -shr 8) -band 0xFF, $script:rootDelay -band 0xFF)
+        [Array]::Copy($rdBytes, 0, $resp, 4, 4)
+        $dispBytes = [byte[]]@(($script:rootDisp -shr 24) -band 0xFF, ($script:rootDisp -shr 16) -band 0xFF, ($script:rootDisp -shr 8) -band 0xFF, $script:rootDisp -band 0xFF)
+        [Array]::Copy($dispBytes, 0, $resp, 8, 4)
+
+        # reference ID: MD5(host)[:4]
+        $md5 = [System.Security.Cryptography.MD5]::Create()
+        $refIdBytes = $md5.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Host))
+        [Array]::Copy($refIdBytes, 0, $resp, 12, 4)
+
         $ntpNow = [uint32]([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 2208988800)
         $nowBytes = [byte[]]@(($ntpNow -shr 24) -band 0xFF, ($ntpNow -shr 16) -band 0xFF, ($ntpNow -shr 8) -band 0xFF, $ntpNow -band 0xFF)
         [Array]::Copy($nowBytes, 0, $resp, 16, 4)  # Ref TS
+        $resp[20] = [byte](Get-Random -Maximum 256)  # Ref frac (random)
         [Array]::Copy($pktData, 40, $resp, 24, 8)   # Orig TS = client's Xmit
         [Array]::Copy($nowBytes, 0, $resp, 32, 4)  # Recv TS
-        $resp[36] = 0x80  # .5 frac
+        $resp[36] = [byte](Get-Random -Maximum 256)
         [Array]::Copy($nowBytes, 0, $resp, 40, 4)  # Xmit TS
-        $resp[44] = 0xA0
+        $resp[44] = [byte](Get-Random -Maximum 256)
         [void]$udpClient.Send($resp, 48, $remoteEP)
     } catch {}
 

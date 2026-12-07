@@ -14,7 +14,7 @@ param(
 
 $BLOCK_K = 16
 $BLOCK_M = 5
-$FRAGMENT_DATA_SIZE = 28
+$FRAGMENT_DATA_SIZE = 12
 $FEEDBACK_PORT = 124
 
 function Write-Log { param([string]$Level, [string]$Msg)
@@ -223,7 +223,8 @@ while ($true) {
     if (-not $senderAddr) { $senderAddr = $remoteEP }
     if ($pktData.Length -lt 48) { continue }
 
-    $payload = $pktData[16..47]
+    # extract 16-byte payload from the 4 fraction fields
+    $payload = $pktData[20..23] + $pktData[28..31] + $pktData[36..39] + $pktData[44..47]
     $seqRaw = ([uint32]$payload[0] -shl 24) -bor ([uint32]$payload[1] -shl 16) -bor ([uint32]$payload[2] -shl 8) -bor [uint32]$payload[3]
 
     # header
@@ -238,7 +239,7 @@ while ($true) {
     }
     if (-not $headerReceived) { continue }
 
-    $encrypted = [byte[]]$payload[4..31]
+    $encrypted = [byte[]]$payload[4..15]
 
     # FEC
     if ($seqRaw -band 0x80000000) {

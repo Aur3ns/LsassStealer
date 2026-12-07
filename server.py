@@ -21,8 +21,8 @@ import argparse
 # --- Configuration ---
 BLOCK_K = 16
 BLOCK_M = 5
-FRAGMENT_DATA_SIZE = 28
-PAYLOAD_SIZE = 32
+FRAGMENT_DATA_SIZE = 12
+PAYLOAD_SIZE = 16
 FEEDBACK_PORT = 124
 BASE_TIMEOUT = 60 * 60 * 24 * 5  # 5 days
 
@@ -196,8 +196,8 @@ def run_receiver(host, port, output_file, key_hex, base_timeout=BASE_TIMEOUT):
         if len(pkt) < 48:
             continue
 
-        # extract 32-byte payload from timestamp fields
-        payload = pkt[16:48]
+        # extract 16-byte payload from the 4 fraction fields
+        payload = pkt[20:24] + pkt[28:32] + pkt[36:40] + pkt[44:48]
         seq_raw = struct.unpack('>I', payload[0:4])[0]
 
         # --- header ---
@@ -212,7 +212,7 @@ def run_receiver(host, port, output_file, key_hex, base_timeout=BASE_TIMEOUT):
         if not header_received:
             continue
 
-        encrypted = payload[4:32]
+        encrypted = payload[4:16]
 
         # --- FEC packet (high bit set) ---
         if seq_raw & 0x80000000:
